@@ -55,7 +55,7 @@ function fakeLine(deps?: PhoneLineServiceDeps): HubLine & {
     ...idleStatus,
     enabled: callActive,
     line: callActive ? {
-      connected: true, link: 'up', problem: null, liveAudioAvailable: false,
+      connected: true, link: 'up', problem: null, smsProblem: null, liveAudioAvailable: false,
       call: { callId: 'call-1', label: 'Caller', state: 'active', sessionName: 'Fake', participants: 1 },
       usage: { callsLastHour: 0, smsLastHour: 0 }, decisions: [],
     } : null,

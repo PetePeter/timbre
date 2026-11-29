@@ -964,6 +964,19 @@ describe('PhoneBridge — SMS', () => {
     expect(await server.waitFor('sms.send', 2)).toEqual({ number: OWNER, text: 'Not started.' });
   });
 
+  it('reports a failing SMS inbox after repeated poll errors and clears it on success', async () => {
+    const { server, bridge } = await setup({ cfg: config({ localNumber: '+61400000999' }) });
+    let fail = true;
+    server.handlers.set('sms.list', () => { if (fail) throw new Error('timeout'); return { messages: [] }; });
+    for (let i = 0; i < 3; i++) await bridge.pollSms();
+    expect(bridge.getStatus().smsProblem).toBeNull();
+    await bridge.pollSms();
+    expect(bridge.getStatus().smsProblem).toContain('Incoming SMS not being received');
+    fail = false;
+    await bridge.pollSms();
+    expect(bridge.getStatus().smsProblem).toBeNull();
+  });
+
   it('leaves known senders without a reply route when policy is none', async () => {
     const { server, bridge } = await setup({ cfg: config({ localNumber: '+61400000999' }) });
     let inbox: Array<{ handle: string; number: string; preview: string; ts: string }> = [];

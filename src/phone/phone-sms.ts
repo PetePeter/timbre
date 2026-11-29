@@ -63,6 +63,9 @@ export interface PhoneSmsReception {
 }
 
 /** Callbacks keep phone policy, recording, and delivery owned by PhoneBridge. */
+/** Failed inbox polls in a row before the line reports a problem (and the line service restarts telefony). */
+export const SMS_POLL_FAILURES_WARN = 4;
+
 export interface PhoneSmsPort {
   client: PhoneSmsClient;
   memory: SmsMemory;
@@ -296,10 +299,21 @@ export class PhoneSms {
     }
   }
 
+  /** Consecutive failed inbox polls; reset by the first one that succeeds. */
+  pollFailures = 0;
+
+  /** Why incoming texts aren't being seen; null while the inbox polls fine. */
+  inboxProblem(): string | null {
+    return this.pollFailures >= SMS_POLL_FAILURES_WARN
+      ? `Incoming SMS not being received: the phone's message inbox hasn't answered ${this.pollFailures} checks in a row.`
+      : null;
+  }
+
   async poll(): Promise<void> {
     if (!this.port.client.isConnected()) return;
     try {
       const { messages } = await this.port.client.request<{ messages: SmsSummary[] }>('sms.list', { limit: 20 });
+      this.setPollFailures(0);
       if (!this.memory.primed) {
         messages.forEach((message) => this.memory.seen.add(message.handle));
         this.memory.primed = true;
@@ -307,8 +321,15 @@ export class PhoneSms {
       }
       for (const message of [...messages].reverse()) await this.onSms(message);
     } catch (err) {
-      this.port.log(`sms poll failed: ${(err as Error).message}`);
+      this.setPollFailures(this.pollFailures + 1);
+      this.port.log(`sms poll failed (${this.pollFailures} in a row): ${(err as Error).message}`);
     }
+  }
+
+  private setPollFailures(count: number): void {
+    const was = this.inboxProblem();
+    this.pollFailures = count;
+    if (this.inboxProblem() !== was) this.port.emitStatus();
   }
 
   receive(message: SmsSummary): Promise<void> { return this.onSms(message); }

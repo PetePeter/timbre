@@ -58,6 +58,8 @@ export interface PhoneLineServiceDeps {
   summaryModel?: () => ChatClient | null;
   /** How long the Bluetooth link may stay down, with telefony reconnecting, before Timbre restarts telefony. */
   linkDownRestartMs?: number;
+  /** Minimum gap between telefony restarts caused by a failing SMS inbox. */
+  smsRestartCooldownMs?: number;
   /** Test seam: the telefony process (real by default). */
   process?: TelefonyProcess;
   /** Inbound-call desk for apps with calls.receive; outlives line restarts. */
@@ -74,6 +76,8 @@ export interface PhoneLineStatus {
 
 /** Default for PhoneLineServiceDeps.linkDownRestartMs: telefony's own recovery gets this long first. */
 export const LINK_DOWN_RESTART_MS = 5 * 60_000;
+/** Default for PhoneLineServiceDeps.smsRestartCooldownMs. */
+export const SMS_RESTART_COOLDOWN_MS = 30 * 60_000;
 
 /** The line's state in one sentence, for tool results and listings. */
 export function describeLine(status: PhoneLineStatus | undefined): string {
@@ -97,6 +101,7 @@ export class PhoneLineService extends EventEmitter implements ChatBridge {
   private appliedLink = '';
   private pendingRestart = false;
   private linkDownTimer: NodeJS.Timeout | null = null;
+  private lastSmsRestart = 0;
   private readonly smsMemory: SmsMemory = { seen: new Set(), received: new Set(), primed: false };
   private readonly contactPins: ContactPinStore;
   private applying: Promise<void> = Promise.resolve();
@@ -433,6 +438,7 @@ export class PhoneLineService extends EventEmitter implements ChatBridge {
     bridge.on('status', (s: PhoneBridgeStatus) => {
       if (!s.call) this.retryPendingRestartIfIdle();
       this.watchLink(s.link);
+      this.watchSmsInbox(s);
       this.emitStatus();
     });
     bridge.start();
@@ -455,6 +461,17 @@ export class PhoneLineService extends EventEmitter implements ChatBridge {
       void this.proc.restart('Bluetooth link down').catch((err) => this.deps.log(`phone line: telefony restart failed: ${(err as Error).message}`));
     }, graceMs);
     this.linkDownTimer.unref?.();
+  }
+
+  /** A wedged SMS inbox (polls time out while calls still work) gets telefony restarted, at most once per cooldown. */
+  private watchSmsInbox(s: PhoneBridgeStatus): void {
+    if (!s.smsProblem || s.call || this.testCall) return;
+    const now = Date.now();
+    const cooldownMs = this.deps.smsRestartCooldownMs ?? SMS_RESTART_COOLDOWN_MS;
+    if (now - this.lastSmsRestart < cooldownMs) return;
+    this.lastSmsRestart = now;
+    this.deps.log(`phone line: ${s.smsProblem} Restarting telefony`);
+    void this.proc.restart('SMS inbox not answering').catch((err) => this.deps.log(`phone line: telefony restart failed: ${(err as Error).message}`));
   }
 
   private clearLinkDownTimer(): void {

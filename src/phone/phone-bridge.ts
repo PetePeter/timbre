@@ -273,6 +273,8 @@ export interface PhoneBridgeStatus {
   link: 'up' | 'down' | 'unknown';
   /** Why calls and texts can't go out right now, in words a caller can act on; null when they can. */
   problem: string | null;
+  /** Why incoming SMS aren't being seen (the inbox poll keeps failing); null when it polls fine. */
+  smsProblem: string | null;
   liveAudioAvailable: boolean;
   call: { callId: string; label: string; state: string; sessionName: string; participants: number } | null;
   usage: { callsLastHour: number; smsLastHour: number };
@@ -467,6 +469,7 @@ export class PhoneBridge extends EventEmitter implements ChatBridge {
       connected: this.deps.client.isConnected(),
       link: this.link,
       problem: this.lineProblem(),
+      smsProblem: this.phoneSms.inboxProblem(),
       liveAudioAvailable: this.liveAudioAvailable,
       call: this.call ? {
         callId: this.call.callId,
