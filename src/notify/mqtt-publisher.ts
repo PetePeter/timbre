@@ -6,6 +6,8 @@ const ALLOWED_EVENTS = new Set<RecordEvent['type']>([
   'call.started', 'call.answered', 'call.ended', 'call.outcome', 'call.transferred',
   'call.agent_reported', 'call.agent_question', 'conference.added', 'sms.received', 'sms.sent',
 ]);
+/** Top-level segment holding one retained sample per live topic: `<prefix>/schema/<rest>` describes `<prefix>/<rest>`. */
+const SCHEMA_SEGMENT = 'schema';
 const CONNECTION_FAILURE_LOG_INTERVAL_MS = 60_000;
 
 export interface MqttPhone { id: string; name: string }
@@ -24,7 +26,7 @@ function topicNames(phones: MqttPhone[]): Map<string, string> {
   for (const p of phones) counts.set(slug(p.name), (counts.get(slug(p.name)) ?? 0) + 1);
   return new Map(phones.map((p) => {
     const s = slug(p.name);
-    return [p.id, s && counts.get(s) === 1 ? s : p.id];
+    return [p.id, s && s !== SCHEMA_SEGMENT && counts.get(s) === 1 ? s : p.id];
   }));
 }
 
@@ -36,21 +38,42 @@ function eventNumber(details: Record<string, unknown>): string | null {
   return text(details.from) ?? text(details.to) ?? text(details.number);
 }
 
+/** Topic tail for an event type: `call.ended` → `call/ended`. */
+function eventTopic(type: string): string {
+  return type.replace('.', '/');
+}
+
+/** The JSON body of an event message; samples on the schema topics use the same builder. */
+function eventPayload(phoneId: string, event: Pick<RecordEvent, 'interactionId' | 'type' | 'occurredAt' | 'details'>, number: string | null) {
+  const details = event.details;
+  return {
+    phoneId,
+    interactionId: event.interactionId,
+    type: event.type,
+    occurredAt: event.occurredAt,
+    untrusted: true,
+    contact: text(details.contact),
+    number: eventNumber(details) ?? number,
+    direction: text(details.direction),
+    details,
+  };
+}
+
 export class MqttPublisher {
   private client: MqttClient | null = null;
   private configKey: string | null = null;
   private topicPrefix = '';
   private phoneTopics = new Map<string, string>();
   private readonly lines = new Map<string, Map<string, LineCall>>();
-  /** Retained state topics of renamed or removed phones (or an old prefix), cleared once connected. */
-  private readonly staleStateTopics = new Set<string>();
+  /** Retained state and schema topics of renamed or removed phones (or an old prefix), cleared once connected. */
+  private readonly staleRetainedTopics = new Set<string>();
   private lastConnectionFailureAt: number | null = null;
   private connectionFailureActive = false;
 
   constructor(private readonly log: (message: string) => void, private readonly now: () => number = Date.now) {}
 
   configure(config: MqttConfig, phones: MqttPhone[] = []): void {
-    const previousStateTopics = this.topicPrefix ? this.currentStateTopics() : [];
+    const previousRetainedTopics = this.topicPrefix ? this.currentRetainedTopics() : [];
     this.phoneTopics = topicNames(phones);
     const key = JSON.stringify(config);
     if (key !== this.configKey) {
@@ -61,8 +84,8 @@ export class MqttPublisher {
       this.connectionFailureActive = false;
       if (config.enabled) this.connect(config);
     }
-    const current = new Set(this.currentStateTopics());
-    for (const topic of previousStateTopics) if (!current.has(topic)) this.staleStateTopics.add(topic);
+    const current = new Set(this.topicPrefix ? this.currentRetainedTopics() : []);
+    for (const topic of previousRetainedTopics) if (!current.has(topic)) this.staleRetainedTopics.add(topic);
     if (this.client?.connected) this.publishCurrentState(this.client);
   }
 
@@ -70,6 +93,8 @@ export class MqttPublisher {
     try {
       const client = connect(config.url, {
         reconnectPeriod: 1000,
+        // A refused login (e.g. credentials fixed on the broker later) must keep retrying, not leave MQTT down until restart.
+        reconnectOnConnackError: true,
         will: { topic: this.statusTopic(), payload: Buffer.from('offline'), qos: 1, retain: true },
         ...(config.username ? { username: config.username } : {}),
         ...(config.password ? { password: config.password } : {}),
@@ -98,19 +123,8 @@ export class MqttPublisher {
     const client = this.client;
     if (!client || !this.topicPrefix) return;
 
-    const details = event.details;
-    const payload = {
-      phoneId,
-      interactionId: event.interactionId,
-      type: event.type,
-      occurredAt: event.occurredAt,
-      untrusted: true,
-      contact: text(details.contact),
-      number: eventNumber(details) ?? lineNumber,
-      direction: text(details.direction),
-      details,
-    };
-    this.publish(client, `${this.phoneBase(phoneId)}/${event.type.replace('.', '/')}`, JSON.stringify(payload), false);
+    const payload = eventPayload(phoneId, event, lineNumber);
+    this.publish(client, `${this.phoneBase(phoneId)}/${eventTopic(event.type)}`, JSON.stringify(payload), false);
     if (state !== before) this.publish(client, this.stateTopic(phoneId), state, true);
   }
 
@@ -156,6 +170,35 @@ export class MqttPublisher {
     return `${this.topicPrefix}/${this.phoneTopics.get(phoneId) ?? phoneId}`;
   }
 
+  /** The schema twin of a live topic under the prefix. */
+  private schemaTopic(liveTopic: string): string {
+    return `${this.topicPrefix}/${SCHEMA_SEGMENT}${liveTopic.slice(this.topicPrefix.length)}`;
+  }
+
+  /**
+   * One retained sample per live topic, keyed by its schema topic: subscribe to `<prefix>/schema/#` to see every topic
+   * Timbre can publish and its payload shape, then drop `/schema` from a topic to listen to the real one.
+   */
+  private schemaMessages(): Map<string, string> {
+    const messages = new Map<string, string>();
+    messages.set(this.schemaTopic(this.statusTopic()), JSON.stringify({ example: true, retained: true, values: ['online', 'offline'] }));
+    for (const phoneId of this.phoneTopics.keys()) {
+      messages.set(this.schemaTopic(this.stateTopic(phoneId)), JSON.stringify({
+        example: true, retained: true, values: ['idle', 'ringing', 'dialing', 'active'],
+      }));
+      for (const type of ALLOWED_EVENTS) {
+        const sample = eventPayload(phoneId, {
+          interactionId: 'example-interaction',
+          type,
+          occurredAt: '2026-01-01T00:00:00.000Z',
+          details: { contact: 'Example Contact', number: '+61400000000', direction: type === 'sms.sent' ? 'outbound' : 'inbound' },
+        }, null);
+        messages.set(this.schemaTopic(`${this.phoneBase(phoneId)}/${eventTopic(type)}`), JSON.stringify({ example: true, retained: false, ...sample }));
+      }
+    }
+    return messages;
+  }
+
   private stateTopic(phoneId: string): string {
     return `${this.phoneBase(phoneId)}/call/state`;
   }
@@ -164,22 +207,24 @@ export class MqttPublisher {
     return `${this.topicPrefix}/status`;
   }
 
-  private currentStateTopics(): string[] {
-    return [...this.phoneTopics.keys()].map((phoneId) => this.stateTopic(phoneId));
+  /** Every retained topic Timbre owns under the current prefix and phones, except status (which goes offline, not empty). */
+  private currentRetainedTopics(): string[] {
+    return [...[...this.phoneTopics.keys()].map((phoneId) => this.stateTopic(phoneId)), ...this.schemaMessages().keys()];
   }
 
   /**
-   * On every (re)connect and phone change: mark Timbre online, clear retained state left on old topics,
-   * then overwrite every phone's state, so a crash, restart or rename leaves nothing stale. Clearing comes
+   * On every (re)connect and phone change: mark Timbre online, clear retained state and schema left on old topics,
+   * then overwrite every phone's state and the schema samples, so a crash, restart or rename leaves nothing stale. Clearing comes
    * first so a topic one phone gave up and another took ends with the new owner's state.
    */
   private publishCurrentState(client: MqttClient): void {
     this.publish(client, this.statusTopic(), 'online', true);
-    for (const topic of this.staleStateTopics) this.publish(client, topic, '', true);
-    this.staleStateTopics.clear();
+    for (const topic of this.staleRetainedTopics) this.publish(client, topic, '', true);
+    this.staleRetainedTopics.clear();
     for (const phoneId of this.phoneTopics.keys()) {
       this.publish(client, this.stateTopic(phoneId), this.lineState(phoneId), true);
     }
+    for (const [topic, message] of this.schemaMessages()) this.publish(client, topic, message, true);
   }
 
   private publish(client: MqttClient, topic: string, message: string, retain: boolean): void {

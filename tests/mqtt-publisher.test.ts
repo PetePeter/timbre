@@ -20,8 +20,9 @@ afterEach(async () => {
   }
 });
 
-async function startBroker(port?: number): Promise<string> {
+async function startBroker(port?: number, authenticate?: (cb: (error: null, ok: boolean) => void) => void): Promise<string> {
   const broker = await Aedes.createBroker();
+  if (authenticate) broker.authenticate = (_client, _user, _pass, cb) => authenticate((error, ok) => cb(error, ok));
   const server = createNetServer(broker.handle);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -64,8 +65,8 @@ function subscribe(url: string): Promise<MqttClient> {
   });
 }
 
-/** Retained status and state topics are published on every connect; event tests skip them. */
-const isEventTopic = (topic: string) => !topic.endsWith('/status') && !topic.endsWith('/call/state');
+/** Retained status, state and schema topics are published on every connect; event tests skip them. */
+const isEventTopic = (topic: string) => !topic.endsWith('/status') && !topic.endsWith('/call/state') && !topic.split('/').includes('schema');
 
 function nextMessage(client: MqttClient): Promise<{ topic: string; payload: Record<string, unknown>; qos: number; retain: boolean }> {
   return new Promise((resolve) => {
@@ -149,6 +150,18 @@ describe('MQTT record publisher', () => {
     expect(() => publisher.configure(config('ftp://invalid.example'))).not.toThrow();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(logs.length).toBeGreaterThan(0);
+    publisher.stop();
+  });
+
+  it('keeps retrying after the broker refuses the login and comes online once it is accepted', async () => {
+    let accept = false;
+    const url = await startBroker(undefined, (cb) => cb(null, accept));
+    const logs: string[] = [];
+    const publisher = new MqttPublisher((m) => logs.push(m));
+    publisher.configure(config(url));
+    await waitFor(() => logs.some((m) => m.startsWith('MQTT connection failed')));
+    accept = true;
+    await waitFor(() => logs.includes('MQTT connection restored'));
     publisher.stop();
   });
 
@@ -277,7 +290,7 @@ describe('MQTT record publisher', () => {
 
     const retained = new Map<string, string>();
     const late = await subscribe(url);
-    late.on('message', (topic, payload) => retained.set(topic, payload.toString()));
+    late.on('message', (topic, payload) => { if (!topic.startsWith('timbre/schema/')) retained.set(topic, payload.toString()); });
     await waitFor(() => retained.size === 2);
     expect(Object.fromEntries(retained)).toEqual({ 'timbre/status': 'online', 'timbre/home/call/state': 'idle' });
     publisher.stop();
@@ -332,9 +345,58 @@ describe('MQTT record publisher', () => {
 
     const retained = new Map<string, string>();
     const late = await subscribe(url);
-    late.on('message', (topic, payload) => retained.set(topic, payload.toString()));
+    late.on('message', (topic, payload) => { if (!topic.startsWith('timbre/schema/')) retained.set(topic, payload.toString()); });
     await waitFor(() => retained.size === 3);
     expect(Object.fromEntries(retained)).toEqual({ 'timbre/status': 'online', 'timbre/work/call/state': 'ringing', 'timbre/home/call/state': 'idle' });
+    publisher.stop();
+  });
+
+  it('retains a sample on <prefix>/schema/<rest> for every live topic <prefix>/<rest>', async () => {
+    const url = await startBroker();
+    const publisher = new MqttPublisher(() => {});
+    publisher.configure(config(url), [{ id: 'phone-1', name: 'Work' }]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const schema = new Map<string, Record<string, unknown>>();
+    const late = await subscribe(url);
+    late.on('message', (topic, payload) => { if (topic.startsWith('timbre/schema/')) schema.set(topic, JSON.parse(payload.toString())); });
+    await waitFor(() => schema.size === 12);
+
+    expect([...schema.keys()].sort()).toEqual([
+      'timbre/schema/status',
+      ...['call/agent_question', 'call/agent_reported', 'call/answered', 'call/ended', 'call/outcome', 'call/started',
+        'call/state', 'call/transferred', 'conference/added', 'sms/received', 'sms/sent'].map((t) => `timbre/schema/work/${t}`),
+    ].sort());
+    expect(schema.get('timbre/schema/work/call/state')).toEqual({ example: true, retained: true, values: ['idle', 'ringing', 'dialing', 'active'] });
+    expect(schema.get('timbre/schema/work/sms/received')).toMatchObject({
+      example: true, retained: false, phoneId: 'phone-1', type: 'sms.received', untrusted: true, number: '+61400000000', contact: 'Example Contact',
+    });
+
+    // The live twin uses the same topic minus /schema and the same payload shape.
+    const liveMessage = nextMessage(late);
+    publisher.onRecordEvent('phone-1', event('sms.received', 'sms'));
+    const live = await liveMessage;
+    expect(live.topic).toBe('timbre/work/sms/received');
+    const { example: _e, retained: _r, ...sampleShape } = schema.get('timbre/schema/work/sms/received')!;
+    expect(Object.keys(live.payload).sort()).toEqual(Object.keys(sampleShape).sort());
+    publisher.stop();
+  });
+
+  it('clears schema samples of a removed phone and never gives a phone the schema slug', async () => {
+    const url = await startBroker();
+    const publisher = new MqttPublisher(() => {});
+    publisher.configure(config(url), [{ id: 'a', name: 'Old' }, { id: 'b', name: 'Schema' }]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    publisher.configure(config(url), [{ id: 'b', name: 'Schema' }]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const topics = new Set<string>();
+    const late = await subscribe(url);
+    late.on('message', (topic) => topics.add(topic));
+    await waitFor(() => topics.size === 14);
+    expect([...topics].some((t) => t.includes('/old/'))).toBe(false);
+    expect(topics.has('timbre/b/call/state')).toBe(true);
+    expect(topics.has('timbre/schema/b/call/state')).toBe(true);
     publisher.stop();
   });
 
@@ -342,7 +404,7 @@ describe('MQTT record publisher', () => {
     const url = await startBroker();
     const subscriber = await subscribe(url);
     const topics: string[] = [];
-    subscriber.on('message', (topic) => topics.push(topic));
+    subscriber.on('message', (topic) => { if (!topic.startsWith('timbre/schema/')) topics.push(topic); });
     const publisher = new MqttPublisher(() => {});
     publisher.configure(config(url), [{ id: 'phone-1', name: 'Home' }]);
     await waitFor(() => topics.length === 2);

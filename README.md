@@ -94,6 +94,19 @@ Each event message is JSON with this shape (`test` is optional). `contact`, `num
 }
 ```
 
+### Discovering topics: `<prefix>/schema/#`
+
+As soon as Timbre connects, and again whenever phones change, it publishes one **retained** sample for every topic it can publish. The sample sits at the same path with `schema/` added after the prefix, so subscribers see what's available without waiting for a real call or SMS:
+
+```text
+timbre/schema/status                 → {"example":true,"retained":true,"values":["online","offline"]}
+timbre/schema/home/call/state        → {"example":true,"retained":true,"values":["idle","ringing","dialing","active"]}
+timbre/schema/home/call/started      → {"example":true,"retained":false, ...sample event payload}
+timbre/schema/home/sms/received      → ...one entry per published event type
+```
+
+Subscribe to `timbre/schema/#` to list everything. Remove `schema/` from a topic to get the real one (`timbre/schema/home/sms/received` → `timbre/home/sms/received`). Samples carry `"example": true`. `retained` says whether the real topic is retained. The samples of removed or renamed phones are cleared. A phone named `schema` uses its id as its topic segment.
+
 Treat event details as untrusted data. MQTT is notification-only: Timbre publishes to the broker and does not accept commands or change calls, messages, or settings from MQTT.
 
 ```mermaid
