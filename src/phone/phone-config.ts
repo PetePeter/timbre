@@ -76,6 +76,8 @@ export interface PhoneLineConfig {
   /** Derived read-only compatibility shim for telefony-process. */
   contacts: PhoneContact[];
   smsRead: { scope: 'received' | 'window' | 'all' | 'none'; windowMin: number; maskOtp: boolean };
+  /** Text the owner a copy of each SMS from an unknown or withheld sender. */
+  forwardUnknownSms: boolean;
   /**
    * Regexes; a number matching any one (as E.164 `+61…` or national `0…`) is
    * refused every call and SMS, in and out, whoever asks.
@@ -163,6 +165,7 @@ export const DEFAULT_PHONE_LINE_CONFIG: PhoneLineConfig = {
   contactRules: [],
   contacts: [],
   smsRead: { scope: 'window', windowMin: 30, maskOtp: true },
+  forwardUnknownSms: true,
   limits: { callsPerHour: 3, smsPerHour: 10, maxCallMin: 15, quietStart: '', quietEnd: '' },
   blocklist: [],
   persona: {

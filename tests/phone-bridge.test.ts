@@ -1196,6 +1196,20 @@ describe('PhoneBridge — SMS', () => {
     expect(delivered).toEqual([]);
   });
 
+  it('with forwarding off, logs an unknown SMS and tells the agent (code masked) instead of texting the owner', async () => {
+    const { server, bridge, delivered } = await setup({ cfg: config({ localNumber: '+61400000999', forwardUnknownSms: false }) });
+    let inbox: Array<{ handle: string; number: string; preview: string; ts: string }> = [];
+    server.handlers.set('sms.list', () => ({ messages: inbox }));
+    server.handlers.set('sms.read', () => ({ text: 'Your code is 482913.' }));
+    await bridge.pollSms();
+    inbox = [{ handle: 'nf1', number: 'BANK', preview: 'Your code', ts: '' }];
+    await bridge.pollSms();
+    expect(server.requests.filter((r) => r.method === 'sms.send')).toHaveLength(0);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].text).toContain('Unknown sender');
+    expect(delivered[0].text).not.toContain('482913');
+  });
+
   it('never auto-replies to a numeric short code', async () => {
     const { server, bridge } = await setup({ cfg: config({
       localNumber: '+61400000999',
